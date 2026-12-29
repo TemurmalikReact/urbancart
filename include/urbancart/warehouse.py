@@ -62,14 +62,154 @@ def create_tables(conn) -> None:
 def load_sales(conn, business_date: dt.date, batches: dict) -> None:
     """T5. Write sales_lines, rejects and load_audit for this business day. Safe to re-run;
     one transaction."""
-    raise NotImplementedError
+    try:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM urbancart.sales_lines WHERE business_date = %s", (business_date,))
+            cur.execute("DELETE FROM urbancart.rejects WHERE business_date = %s", (business_date,))
+            cur.execute("DELETE FROM urbancart.load_audit WHERE business_date = %s", (business_date,))
+
+            sales_rows = []
+            reject_rows = []
+            audit_rows = []
+
+            for store_id, batch in sorted(batches.items()):
+                sid = store_id.upper()
+                audit_rows.append(
+                    (
+                        business_date,
+                        sid,
+                        batch.file_name,
+                        batch.rows_read,
+                        len(batch.rows),
+                        len(batch.rejects),
+                        batch.duplicates,
+                    )
+                )
+                for r in batch.rows:
+                    sales_rows.append(
+                        (
+                            business_date,
+                            sid,
+                            r["receipt_id"],
+                            r["line_no"],
+                            r["sold_at"],
+                            r["sku"],
+                            r["qty"],
+                            r["unit_price"],
+                            r["discount"],
+                            r["amount"],
+                            r["payment"],
+                        )
+                    )
+                for line_number, reason in batch.rejects:
+                    reject_rows.append(
+                        (business_date, sid, batch.file_name, line_number, reason)
+                    )
+
+            if sales_rows:
+                cur.executemany(
+                    """
+                    INSERT INTO urbancart.sales_lines (
+                        business_date, store_id, receipt_id, line_no, sold_at,
+                        sku, qty, unit_price, discount, amount, payment
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    sales_rows,
+                )
+            if reject_rows:
+                cur.executemany(
+                    """
+                    INSERT INTO urbancart.rejects (
+                        business_date, store_id, file_name, line_number, reason
+                    ) VALUES (%s, %s, %s, %s, %s)
+                    """,
+                    reject_rows,
+                )
+            if audit_rows:
+                cur.executemany(
+                    """
+                    INSERT INTO urbancart.load_audit (
+                        business_date, store_id, file_name, rows_read,
+                        rows_loaded, rows_rejected, duplicates
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    audit_rows,
+                )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def build_daily_summary(conn, business_date: dt.date) -> None:
     """T6. (Re)build daily_store_sales for this business day."""
-    raise NotImplementedError
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM urbancart.daily_store_sales WHERE business_date = %s",
+                (business_date,),
+            )
+            cur.execute(
+                """
+                INSERT INTO urbancart.daily_store_sales (
+                    business_date, store_id, receipts, items,
+                    gross_amount, refunds_amount, net_amount
+                )
+                WITH agg AS (
+                    SELECT
+                        store_id,
+                        COUNT(DISTINCT receipt_id) FILTER (WHERE qty > 0) AS receipts,
+                        COALESCE(SUM(qty) FILTER (WHERE qty > 0), 0) AS items,
+                        COALESCE(SUM(amount) FILTER (WHERE qty > 0), 0) AS gross_amount,
+                        COALESCE(-SUM(amount) FILTER (WHERE qty < 0), 0) AS refunds_amount,
+                        COALESCE(SUM(amount), 0) AS net_amount
+                    FROM urbancart.sales_lines
+                    WHERE business_date = %s
+                    GROUP BY store_id
+                )
+                SELECT
+                    a.business_date,
+                    a.store_id,
+                    COALESCE(g.receipts, 0),
+                    COALESCE(g.items, 0),
+                    COALESCE(g.gross_amount, 0),
+                    COALESCE(g.refunds_amount, 0),
+                    COALESCE(g.net_amount, 0)
+                FROM urbancart.load_audit a
+                LEFT JOIN agg g ON g.store_id = a.store_id
+                WHERE a.business_date = %s
+                """,
+                (business_date, business_date),
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def check_quality(conn, business_date: dt.date, max_reject_rate: float) -> list[str]:
     """T7. [] when the day is fine, else e.g. ['HIGH_REJECTS:S08'] or ['NO_DATA']."""
-    raise NotImplementedError
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT store_id, rows_read, rows_rejected
+            FROM urbancart.load_audit
+            WHERE business_date = %s
+            ORDER BY store_id
+            """,
+            (business_date,),
+        )
+        rows = cur.fetchall()
+
+    if not rows:
+        return ["NO_DATA"]
+
+    problems: list[str] = []
+    limit = float(max_reject_rate)
+    for store_id, rows_read, rows_rejected in rows:
+        if rows_read and rows_read > 0:
+            rate = rows_rejected / rows_read
+            if rate > limit:
+                problems.append(f"HIGH_REJECTS:{store_id}")
+    return sorted(problems)
+
